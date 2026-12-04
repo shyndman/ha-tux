@@ -27,7 +27,6 @@ from ha_tux.host_device import build_host_device_info
 from ha_tux.mpris.album_art import (
     AlbumArtPayload,
     AlbumArtResolver,
-    youtube_thumbnail_url,
 )
 from ha_tux.mpris.player import (
     DEFAULT_POSITION_POLL_SECONDS,
@@ -363,10 +362,10 @@ class MprisBridge:
         position_us = await player.get_position()
         volume = await player.get_volume()
 
-        art_url = metadata_string(metadata, "mpris:artUrl") or youtube_thumbnail_url(
-            metadata_string(metadata, "xesam:url")
+        album_art = self._album_art_resolver.resolve(
+            metadata_string(metadata, "mpris:artUrl"),
+            page_url=metadata_string(metadata, "xesam:url"),
         )
-        album_art = self._album_art_resolver.resolve(art_url)
         self._update_last_nonzero_volume(volume)
 
         return MediaSnapshot(

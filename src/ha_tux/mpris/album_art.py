@@ -1,38 +1,44 @@
 import base64
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
-from typing import Literal
+from typing import Final
 from urllib.parse import parse_qs, unquote, urlparse
 
 from libsh import get_logger
-
-SupportedImageMimeType = Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+from PIL import Image, UnidentifiedImageError
 
 LOGGER = get_logger("mpris")
 
-DATA_URL_PREFIX = "data:"
-BASE64_MARKER = ";base64,"
-HTTP_SCHEMES = frozenset({"http", "https"})
-LOCAL_FILE_HOSTS = frozenset({"", "localhost"})
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-JPEG_SIGNATURE = b"\xff\xd8\xff"
-GIF87A_SIGNATURE = b"GIF87a"
-GIF89A_SIGNATURE = b"GIF89a"
-RIFF_SIGNATURE = b"RIFF"
-WEBP_SIGNATURE = b"WEBP"
-RIFF_WEBP_FORMAT_OFFSET = 8
-MIN_WEBP_SIGNATURE_BYTES = 12
-YOUTUBE_HOSTS = frozenset(
+DATA_URL_PREFIX: Final = "data:"
+BASE64_MARKER: Final = ";base64,"
+HTTP_SCHEMES: Final = frozenset({"http", "https"})
+LOCAL_FILE_HOSTS: Final = frozenset({"", "localhost"})
+
+ALBUM_ART_MAX_DIMENSION_PX: Final = 256
+ALBUM_ART_MAX_DATA_URL_BYTES: Final = 15_360
+ALBUM_ART_WEBP_MIME_TYPE: Final = "image/webp"
+ALBUM_ART_WEBP_QUALITIES: Final[tuple[int, ...]] = (80, 65, 50, 35, 20)
+ALBUM_ART_FALLBACK_DIMENSIONS_PX: Final[tuple[int, ...]] = (
+    ALBUM_ART_MAX_DIMENSION_PX,
+    192,
+    128,
+    96,
+)
+
+YOUTUBE_HOSTS: Final = frozenset(
     {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
 )
-YOUTUBE_SHORT_HOST = "youtu.be"
+YOUTUBE_SHORT_HOST: Final = "youtu.be"
 # ponytail: hq720 may 404 on some videos; switch to hqdefault.jpg (always present) if it bites
-YOUTUBE_THUMBNAIL_TEMPLATE = "https://i.ytimg.com/vi/{video_id}/hq720.jpg"
+YOUTUBE_THUMBNAIL_TEMPLATE: Final = "https://i.ytimg.com/vi/{video_id}/hq720.jpg"
 
 
 def youtube_thumbnail_url(page_url: str | None) -> str | None:
+    """Return a YouTube thumbnail URL for watch/short links, or ``None``."""
     if not page_url:
         return None
+
     parsed = urlparse(page_url)
     if parsed.hostname == YOUTUBE_SHORT_HOST:
         video_id = parsed.path.lstrip("/")
@@ -40,19 +46,25 @@ def youtube_thumbnail_url(page_url: str | None) -> str | None:
         video_id = next(iter(parse_qs(parsed.query).get("v", [])), "")
     else:
         return None
+
     if not video_id:
         return None
+
     return YOUTUBE_THUMBNAIL_TEMPLATE.format(video_id=video_id)
 
 
 @dataclass(frozen=True, slots=True)
 class AlbumArtPayload:
+    """Resolved album art URL and whether Home Assistant can reach it remotely."""
+
     url: str
     remotely_accessible: bool
 
 
 @dataclass(frozen=True, slots=True)
 class AlbumArtCacheKey:
+    """File metadata key invalidating cached local album art when the file changes."""
+
     path: Path
     mtime_ns: int
     size: int
@@ -65,20 +77,42 @@ class _CachedAlbumArt:
     payload: AlbumArtPayload
 
 
+@dataclass(frozen=True, slots=True)
+class _EncodedWebP:
+    data_url: str
+    encoded_bytes: int
+    dimensions: tuple[int, int]
+    quality: int
+
+
 class AlbumArtResolver:
+    """Resolves MPRIS album art URLs and bounds local files for WebSocket MQTT."""
+
     def __init__(self) -> None:
         self._cached_file: _CachedAlbumArt | None = None
         self._last_missing_url: str | None = None
 
-    def resolve(self, art_url: str | None) -> AlbumArtPayload:
-        if art_url is None or art_url == "":
-            self._last_missing_url = None
-            return AlbumArtPayload(url="", remotely_accessible=False)
-
-        parsed = urlparse(art_url)
-        if parsed.scheme in HTTP_SCHEMES:
+    def resolve(
+        self, art_url: str | None, *, page_url: str | None = None
+    ) -> AlbumArtPayload:
+        """Resolve art using remote URL, then YouTube thumbnail, then local file."""
+        parsed = urlparse(art_url) if art_url else None
+        if art_url and parsed is not None and parsed.scheme in HTTP_SCHEMES:
             self._last_missing_url = None
             return AlbumArtPayload(url=art_url, remotely_accessible=True)
+
+        youtube_url = youtube_thumbnail_url(page_url)
+        if youtube_url is not None:
+            self._last_missing_url = None
+            LOGGER.debug(
+                "Using YouTube thumbnail URL for MPRIS album art",
+                thumbnail_url=youtube_url,
+            )
+            return AlbumArtPayload(url=youtube_url, remotely_accessible=True)
+
+        if parsed is None or art_url is None:
+            self._last_missing_url = None
+            return AlbumArtPayload(url="", remotely_accessible=False)
 
         if parsed.scheme != "file":
             self._last_missing_url = None
@@ -127,16 +161,10 @@ class AlbumArtResolver:
             LOGGER.exception("Unable to read album art file", path=str(path))
             return AlbumArtPayload(url="", remotely_accessible=False)
 
-        mime_type = detect_image_mime_type(file_bytes)
-        if mime_type is None:
-            LOGGER.warning("Unsupported album art file type", path=str(path))
-            return AlbumArtPayload(url="", remotely_accessible=False)
+        payload = _transcode_local_image(file_bytes, path=path)
+        if not payload.url:
+            return payload
 
-        encoded = base64.b64encode(file_bytes).decode("ascii")
-        payload = AlbumArtPayload(
-            url=f"{DATA_URL_PREFIX}{mime_type}{BASE64_MARKER}{encoded}",
-            remotely_accessible=True,
-        )
         self._cached_file = _CachedAlbumArt(
             original_url=original_url,
             key=key,
@@ -152,24 +180,68 @@ class AlbumArtResolver:
         LOGGER.warning("Album art file not found", path=str(path))
 
 
-def detect_image_mime_type(file_bytes: bytes) -> SupportedImageMimeType | None:
-    if file_bytes.startswith(PNG_SIGNATURE):
-        return "image/png"
+def _transcode_local_image(file_bytes: bytes, *, path: Path) -> AlbumArtPayload:
+    try:
+        with Image.open(BytesIO(file_bytes)) as opened:
+            original_dimensions = opened.size
+            target_mode = "RGBA" if opened.has_transparency_data else "RGB"
+            normalized = opened.convert(target_mode)
+    except (
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        OSError,
+        SyntaxError,
+        EOFError,
+    ) as error:
+        LOGGER.warning(
+            "Unable to decode album art file",
+            path=str(path),
+            error=str(error),
+        )
+        return AlbumArtPayload(url="", remotely_accessible=False)
 
-    if file_bytes.startswith(JPEG_SIGNATURE):
-        return "image/jpeg"
+    encoded = _encode_within_budget(normalized)
+    if encoded is None:
+        LOGGER.warning(
+            "Dropping album art exceeding payload byte ceiling",
+            path=str(path),
+            original_dimensions=original_dimensions,
+            original_bytes=len(file_bytes),
+            max_data_url_bytes=ALBUM_ART_MAX_DATA_URL_BYTES,
+        )
+        return AlbumArtPayload(url="", remotely_accessible=False)
 
-    if file_bytes.startswith(GIF87A_SIGNATURE) or file_bytes.startswith(
-        GIF89A_SIGNATURE
-    ):
-        return "image/gif"
+    LOGGER.info(
+        "Transcoded local album art",
+        path=str(path),
+        original_dimensions=original_dimensions,
+        encoded_dimensions=encoded.dimensions,
+        original_bytes=len(file_bytes),
+        encoded_bytes=encoded.encoded_bytes,
+        data_url_bytes=len(encoded.data_url),
+        quality=encoded.quality,
+    )
+    return AlbumArtPayload(url=encoded.data_url, remotely_accessible=True)
 
-    if (
-        len(file_bytes) >= MIN_WEBP_SIGNATURE_BYTES
-        and file_bytes.startswith(RIFF_SIGNATURE)
-        and file_bytes[RIFF_WEBP_FORMAT_OFFSET:MIN_WEBP_SIGNATURE_BYTES]
-        == WEBP_SIGNATURE
-    ):
-        return "image/webp"
+
+def _encode_within_budget(image: Image.Image) -> _EncodedWebP | None:
+    for max_dim in ALBUM_ART_FALLBACK_DIMENSIONS_PX:
+        candidate = image.copy()
+        candidate.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+        for quality in ALBUM_ART_WEBP_QUALITIES:
+            buffer = BytesIO()
+            candidate.save(buffer, format="WEBP", quality=quality)
+            encoded_bytes = buffer.getvalue()
+            encoded_b64 = base64.b64encode(encoded_bytes).decode("ascii")
+            data_url = f"{DATA_URL_PREFIX}{ALBUM_ART_WEBP_MIME_TYPE}{BASE64_MARKER}{encoded_b64}"
+
+            if len(data_url) <= ALBUM_ART_MAX_DATA_URL_BYTES:
+                return _EncodedWebP(
+                    data_url=data_url,
+                    encoded_bytes=len(encoded_bytes),
+                    dimensions=candidate.size,
+                    quality=quality,
+                )
 
     return None

@@ -11,6 +11,7 @@ dependencies = [
     "aiomqtt>=2.5.1",
     "ha-mqtt-discoverable",
     "libsh>=0.2.0",
+    "pillow>=13.0.0",
     "pydantic>=2.13.4",
     "sdbus>=0.14.2",
     "structlog>=25.5.0",

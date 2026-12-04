@@ -1,22 +1,23 @@
 from __future__ import annotations
 
 import asyncio
-from base64 import b64encode
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from typing import cast
 
 import aiomqtt
 import pytest
 from ha_mqtt_discoverable import DeviceInfo
+from PIL import Image
 from structlog.testing import capture_logs
 
 from ha_tux.config import HaTuxConfig
 from ha_tux.foundation.time import MICROSECONDS_PER_SECOND
 from ha_tux.mpris import MprisBridge, PLAYERCTLD_SERVICE_NAME, run_mpris
-from ha_tux.mpris.album_art import AlbumArtResolver
+from ha_tux.mpris.album_art import ALBUM_ART_MAX_DATA_URL_BYTES, AlbumArtResolver
 from ha_tux.mpris.player import (
     MPRIS_PLAYER_INTERFACE,
     MetadataMap,
@@ -213,16 +214,26 @@ def test_snapshot_publishes_media_state_over_mqtt() -> None:
     asyncio.run(run())
 
 
+def _png_bytes(
+    size: tuple[int, int] = (336, 188),
+    *,
+    mode: str = "RGB",
+    color: tuple[int, ...] = (20, 80, 140),
+) -> bytes:
+    buffer = BytesIO()
+    Image.new(mode, size, color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 def test_snapshot_logs_album_art_payload_size_without_raw_data_uri(
     tmp_path: Path,
 ) -> None:
     async def run() -> None:
-        png_bytes = b"\x89PNG\r\n\x1a\n" + b"payload"
-        art = tmp_path / "firefox-art"
-        _ = art.write_bytes(png_bytes)
+        art = tmp_path / "firefox-art.png"
+        _ = art.write_bytes(_png_bytes(mode="RGBA", color=(20, 80, 140, 255)))
         player = FakeMprisPlayer()
         player.metadata["mpris:artUrl"] = ("s", art.as_uri())
-        bridge, _session, _source, _created = _build_bridge(
+        bridge, session, _source, _created = _build_bridge(
             players=[player], position_poll_seconds=60.0
         )
 
@@ -230,16 +241,77 @@ def test_snapshot_logs_album_art_payload_size_without_raw_data_uri(
             task = asyncio.create_task(bridge.run())
             await settle()
 
-        expected_url = f"data:image/png;base64,{b64encode(png_bytes).decode('ascii')}"
+        published_urls = [str(value) for value in _topic_values(session, "albumart")]
+        assert len(published_urls) == 1
+        published_url = published_urls[0]
+        assert published_url.startswith("data:image/webp;base64,")
+        assert len(published_url) <= ALBUM_ART_MAX_DATA_URL_BYTES
+
         art_logs = [
             entry
             for entry in logs
             if entry.get("event") == "Publishing MPRIS album art payload"
         ]
         assert len(art_logs) == 1
-        assert cast(int, art_logs[0]["album_art_payload_bytes"]) == len(expected_url)
+        assert cast(int, art_logs[0]["album_art_payload_bytes"]) == len(published_url)
         assert art_logs[0]["album_art_remotely_accessible"] is True
-        assert expected_url not in str(art_logs[0])
+        assert published_url not in str(art_logs[0])
+
+        _ = task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+
+
+def test_snapshot_prefers_youtube_thumbnail_over_local_art_file(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        local_art = tmp_path / "local.png"
+        _ = local_art.write_bytes(_png_bytes())
+        player = FakeMprisPlayer()
+        player.metadata["mpris:artUrl"] = ("s", local_art.as_uri())
+        player.metadata["xesam:url"] = (
+            "s",
+            "https://www.youtube.com/watch?v=kqEWGa-aEmI",
+        )
+        bridge, session, _source, _created = _build_bridge(
+            players=[player], position_poll_seconds=60.0
+        )
+
+        task = asyncio.create_task(bridge.run())
+        await settle()
+
+        assert _topic_values(session, "albumart") == [
+            "https://i.ytimg.com/vi/kqEWGa-aEmI/hq720.jpg"
+        ]
+        assert _topic_values(session, "media_image_remotely_accessible") == ["true"]
+
+        _ = task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+
+
+def test_snapshot_prefers_direct_https_art_url_over_youtube_url() -> None:
+    async def run() -> None:
+        player = FakeMprisPlayer()
+        player.metadata["mpris:artUrl"] = ("s", "https://example.test/cover.jpg")
+        player.metadata["xesam:url"] = (
+            "s",
+            "https://www.youtube.com/watch?v=kqEWGa-aEmI",
+        )
+        bridge, session, _source, _created = _build_bridge(
+            players=[player], position_poll_seconds=60.0
+        )
+
+        task = asyncio.create_task(bridge.run())
+        await settle()
+
+        assert _topic_values(session, "albumart") == ["https://example.test/cover.jpg"]
+        assert _topic_values(session, "media_image_remotely_accessible") == ["true"]
 
         _ = task.cancel()
         with suppress(asyncio.CancelledError):

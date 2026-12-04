@@ -25,6 +25,7 @@ INITIAL_RECONNECT_DELAY_SECONDS: Final[float] = 2.0
 MAX_RECONNECT_DELAY_SECONDS: Final[float] = 60.0
 BACKOFF_MULTIPLIER: Final[float] = 2.0
 RECONNECT_ERROR_GRACE_SECONDS: Final[float] = 180.0
+STABLE_SESSION_SECONDS: Final[float] = 60.0
 
 _CONNECT_ERRORS: Final[tuple[type[Exception], ...]] = (aiomqtt.MqttError, OSError)
 
@@ -118,9 +119,9 @@ class SessionRuntime:
     Connect-time transport errors (``MqttError`` / ``OSError``) and post-connect
     ``MqttError`` failures trigger in-process reconnect with bounded exponential
     backoff (2s -> 60s cap, holding at 60s indefinitely and resetting once a
-    session connects cleanly). Non-MQTT command errors are isolated to logs;
-    unhandled non-MQTT feature failures unwind the session and propagate so
-    systemd can restart the process.
+    session stays connected for ``stable_session_seconds``). Non-MQTT command
+    errors are isolated to logs; unhandled non-MQTT feature failures unwind the
+    session and propagate so systemd can restart the process.
     """
 
     def __init__(
@@ -135,6 +136,7 @@ class SessionRuntime:
         sleep: SleepFn = asyncio.sleep,
         monotonic: MonotonicFn = time.monotonic,
         reconnect_error_grace_seconds: float = RECONNECT_ERROR_GRACE_SECONDS,
+        stable_session_seconds: float = STABLE_SESSION_SECONDS,
     ) -> None:
         """Configure the runtime with its session seam, features, and host metadata."""
         self._session_factory: SessionFactory = session_factory
@@ -146,6 +148,7 @@ class SessionRuntime:
         self._sleep: SleepFn = sleep
         self._monotonic: MonotonicFn = monotonic
         self._reconnect_error_grace_seconds: float = reconnect_error_grace_seconds
+        self._stable_session_seconds: float = stable_session_seconds
         self._delay_seconds: float = INITIAL_RECONNECT_DELAY_SECONDS
         self._disconnect_started_at: float | None = None
 
@@ -208,15 +211,7 @@ class SessionRuntime:
         except _CONNECT_ERRORS as error:
             raise _TransportReconnectError(error) from error
 
-        self._disconnect_started_at = None
-
-        if self._delay_seconds != INITIAL_RECONNECT_DELAY_SECONDS:
-            LOGGER.info(
-                "Reset MQTT reconnect backoff",
-                previous_delay_seconds=self._delay_seconds,
-                delay_seconds=INITIAL_RECONNECT_DELAY_SECONDS,
-            )
-            self._delay_seconds = INITIAL_RECONNECT_DELAY_SECONDS
+        connected_at = self._monotonic()
 
         LOGGER.info(
             "Connected MQTT session",
@@ -242,13 +237,38 @@ class SessionRuntime:
                         name=f"feature:{feature.name}",
                     )
         except BaseException as error:
+            disconnected_at = self._monotonic()
             await session.__aexit__(type(error), error, error.__traceback__)
             mqtt_error = _extract_mqtt_error(error)
             if mqtt_error is not None:
+                self._update_backoff_after_session(connected_at, disconnected_at)
                 raise _TransportReconnectError(mqtt_error) from mqtt_error
             raise
         else:
             await session.__aexit__(None, None, None)
+
+    def _update_backoff_after_session(
+        self, connected_at: float, disconnected_at: float
+    ) -> None:
+        connected_duration = disconnected_at - connected_at
+        if connected_duration >= self._stable_session_seconds:
+            self._disconnect_started_at = None
+            if self._delay_seconds != INITIAL_RECONNECT_DELAY_SECONDS:
+                LOGGER.info(
+                    "Reset MQTT reconnect backoff",
+                    previous_delay_seconds=self._delay_seconds,
+                    delay_seconds=INITIAL_RECONNECT_DELAY_SECONDS,
+                    connected_seconds=round(connected_duration, 1),
+                )
+                self._delay_seconds = INITIAL_RECONNECT_DELAY_SECONDS
+            return
+
+        LOGGER.debug(
+            "MQTT session ended before stability threshold; keeping reconnect backoff",
+            connected_seconds=round(connected_duration, 1),
+            stable_session_seconds=self._stable_session_seconds,
+            delay_seconds=self._delay_seconds,
+        )
 
     async def _on_callback_error(
         self, error: Exception, message: aiomqtt.Message

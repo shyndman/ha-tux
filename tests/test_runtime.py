@@ -17,6 +17,7 @@ from ha_tux.runtime import (
     ManagedSession,
     MonotonicFn,
     RECONNECT_ERROR_GRACE_SECONDS,
+    STABLE_SESSION_SECONDS,
     SessionContext,
     SessionRuntime,
     SleepFn,
@@ -28,6 +29,18 @@ DEVICE = DeviceInfo(name="ha-tux", identifiers="ha-tux-test")
 TEST_CONFIG = HaTuxConfig()
 
 
+class _FakeClock:
+    def __init__(self, initial: float = 100.0) -> None:
+        self.now: float = initial
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        await asyncio.sleep(0)
+
+
 def _make_runtime(
     *,
     sessions: list[InMemorySession],
@@ -37,6 +50,7 @@ def _make_runtime(
     sleep: SleepFn | None = None,
     monotonic: MonotonicFn = time.monotonic,
     reconnect_error_grace_seconds: float = RECONNECT_ERROR_GRACE_SECONDS,
+    stable_session_seconds: float = STABLE_SESSION_SECONDS,
 ) -> SessionRuntime:
     planned_errors = list(connect_errors or [])
     recorded_delays = delays if delays is not None else []
@@ -67,6 +81,7 @@ def _make_runtime(
         sleep=fake_sleep,
         monotonic=monotonic,
         reconnect_error_grace_seconds=reconnect_error_grace_seconds,
+        stable_session_seconds=stable_session_seconds,
     )
 
 
@@ -150,11 +165,12 @@ def test_transport_failures_backoff_exponentially_and_cap_at_60s() -> None:
     asyncio.run(scenario())
 
 
-def test_backoff_resets_after_clean_connect() -> None:
+def test_backoff_resets_after_stable_session() -> None:
     async def scenario() -> None:
         sessions: list[InMemorySession] = []
         delays: list[float] = []
         connected = asyncio.Event()
+        clock = _FakeClock()
 
         async def feature(_ctx: SessionContext) -> None:
             connected.set()
@@ -171,6 +187,9 @@ def test_backoff_resets_after_clean_connect() -> None:
             features=[Feature("f", frozenset({"all"}), feature)],
             connect_errors=connect_errors,
             delays=delays,
+            sleep=clock.sleep,
+            monotonic=clock,
+            stable_session_seconds=30.0,
         )
 
         task = asyncio.create_task(runtime.run())
@@ -179,8 +198,9 @@ def test_backoff_resets_after_clean_connect() -> None:
         _ = await asyncio.wait_for(connected.wait(), timeout=2)
         connected.clear()
 
-        # Dropping after a clean connect must restart backoff at 2s, not 8s.
-        sessions[-1].fail_transport(aiomqtt.MqttError("dropped after connect"))
+        # Dropping after staying connected past stable_session_seconds restarts backoff at 2s.
+        clock.now += 35.0
+        sessions[-1].fail_transport(aiomqtt.MqttError("dropped after stable run"))
         _ = await asyncio.wait_for(connected.wait(), timeout=2)
 
         assert delays == [2.0, 4.0, 2.0]
@@ -188,6 +208,65 @@ def test_backoff_resets_after_clean_connect() -> None:
         _ = task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+
+    asyncio.run(scenario())
+
+
+def test_short_lived_sessions_keep_ramping_backoff_and_escalate_to_error() -> None:
+    async def scenario() -> None:
+        sessions: list[InMemorySession] = []
+        delays: list[float] = []
+        clock = _FakeClock()
+        ready = asyncio.Event()
+        attempts = 0
+
+        async def failing_post_connect(_ctx: SessionContext) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 8:
+                clock.now += 10.0
+                raise aiomqtt.MqttError("post-connect timeout")
+            ready.set()
+            _ = await asyncio.Event().wait()
+
+        runtime = _make_runtime(
+            sessions=sessions,
+            features=[Feature("f", frozenset({"all"}), failing_post_connect)],
+            delays=delays,
+            sleep=clock.sleep,
+            monotonic=clock,
+            reconnect_error_grace_seconds=180.0,
+        )
+
+        with capture_logs() as logs:
+            task = asyncio.create_task(runtime.run())
+            _ = await asyncio.wait_for(ready.wait(), timeout=2)
+
+            _ = task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+        assert delays == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0]
+        reconnect_logs = [
+            entry for entry in logs if entry.get("event") == "Reconnecting MQTT session"
+        ]
+        assert [entry.get("log_level") for entry in reconnect_logs[:8]] == [
+            "warning",
+            "warning",
+            "warning",
+            "warning",
+            "warning",
+            "warning",
+            "error",
+            "error",
+        ]
+        kept_backoff_logs = [
+            entry
+            for entry in logs
+            if entry.get("event")
+            == "MQTT session ended before stability threshold; keeping reconnect backoff"
+        ]
+        assert len(kept_backoff_logs) == 8
 
     asyncio.run(scenario())
 
@@ -350,13 +429,8 @@ def test_run_poller_executes_immediately_repeats_and_propagates_failure() -> Non
 def test_reconnect_logs_warning_within_grace_then_error_and_resets_on_connect() -> None:
     async def scenario() -> None:
         sessions: list[InMemorySession] = []
-        now = 100.0
+        clock = _FakeClock()
         connected = asyncio.Event()
-
-        async def advance_clock(seconds: float) -> None:
-            nonlocal now
-            now += seconds
-            await asyncio.sleep(0)
 
         async def feature(_ctx: SessionContext) -> None:
             connected.set()
@@ -382,8 +456,8 @@ def test_reconnect_logs_warning_within_grace_then_error_and_resets_on_connect() 
             sessions=sessions,
             features=[Feature("f", frozenset({"all"}), feature)],
             connect_errors=connect_errors,
-            sleep=advance_clock,
-            monotonic=lambda: now,
+            sleep=clock.sleep,
+            monotonic=clock,
             reconnect_error_grace_seconds=180.0,
         )
 
@@ -392,7 +466,8 @@ def test_reconnect_logs_warning_within_grace_then_error_and_resets_on_connect() 
             _ = await asyncio.wait_for(connected.wait(), timeout=2)
             connected.clear()
 
-            # Drop clean session; next failure should be warning again, not error.
+            # Drop stable session; next failure should be warning again, not error.
+            clock.now += 70.0
             sessions[-1].fail_transport(aiomqtt.MqttError("dropped"))
             _ = await asyncio.wait_for(connected.wait(), timeout=2)
 
