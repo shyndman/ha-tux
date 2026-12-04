@@ -1,7 +1,7 @@
 [Unit]
 Description=Publish host MPRIS and input-presence state to Home Assistant
-After=network-online.target user@1000.service
-Wants=network-online.target
+After=network-online.target user@1000.service playerctld.service
+Wants=network-online.target playerctld.service
 
 [Service]
 Type=exec
@@ -19,9 +19,8 @@ RestartSec=1
 
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=tmpfs
-BindPaths=/home/shyndman/.config/ha-tux
-BindReadOnlyPaths=-/home/shyndman/.mozilla/firefox/firefox-mpris
+ProtectHome=read-only
+ReadWritePaths=/home/shyndman/.config/ha-tux
 BindReadOnlyPaths=/run/user/1000/bus
 PrivateTmp=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
