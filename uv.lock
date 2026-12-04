@@ -56,7 +56,7 @@ wheels = [
 [[package]]
 name = "ha-mqtt-discoverable"
 version = "1.0.0"
-source = { git = "https://github.com/shyndman/ha-mqtt-discoverable#e3f17510825dce53863593a007084b4710674e87" }
+source = { git = "https://github.com/shyndman/ha-mqtt-discoverable#c6b4d7aac6db612171a8b78b4b8f7d8d0f446742" }
 dependencies = [
     { name = "aiomqtt" },
     { name = "gitlike-commands" },
